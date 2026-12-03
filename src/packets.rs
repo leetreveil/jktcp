@@ -678,6 +678,39 @@ pub fn mss_option(mss: u16) -> [u8; 4] {
     [2, 4, mss[0], mss[1]]
 }
 
+/// Scan a TCP options blob for the Maximum Segment Size option. Returns the
+/// value if present and well-formed; otherwise None. A zero MSS is treated as
+/// absent.
+pub fn parse_mss(options: &[u8]) -> Option<u16> {
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            0 => return None, // End-of-options
+            1 => i += 1,      // NOP
+            2 => {
+                // MSS: kind=2, length=4, value (big-endian).
+                if i + 3 < options.len() && options[i + 1] == 4 {
+                    let mss = u16::from_be_bytes([options[i + 2], options[i + 3]]);
+                    return (mss != 0).then_some(mss);
+                }
+                return None;
+            }
+            _ => {
+                // Skip unknown TLV option by its length byte.
+                if i + 1 >= options.len() {
+                    return None;
+                }
+                let len = options[i + 1] as usize;
+                if len < 2 {
+                    return None;
+                }
+                i += len;
+            }
+        }
+    }
+    None
+}
+
 /// Build a TCP Window Scale option
 pub fn window_scale_option(shift: u8) -> [u8; 3] {
     // kind=3, length=3, shift_count
