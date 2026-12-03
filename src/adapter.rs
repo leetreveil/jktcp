@@ -93,6 +93,8 @@ struct ConnectionState {
     bytes_in_flight: usize,
     peer_window: u32,
     peer_wscale: Option<u8>,
+    /// MSS the peer advertised in its SYN-ACK, if any.
+    peer_mss: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,6 +118,7 @@ impl ConnectionState {
             bytes_in_flight: 0,
             peer_window: 0,
             peer_wscale: None,
+            peer_mss: None,
         }
     }
 }
@@ -158,6 +161,11 @@ fn seq_lte(a: u32, b: u32) -> bool {
 /// usage patterns.
 /// Default MSS: IPv6 min MTU (1280) minus headers.
 const DEFAULT_MSS: usize = 1280 - 40 - 20;
+
+/// Send MSS to assume when the peer's SYN-ACK carries no MSS option
+/// (RFC 9293 3.7.1).
+const DEFAULT_SEND_MSS_V4: usize = 536;
+const DEFAULT_SEND_MSS_V6: usize = 1220;
 
 #[derive(Debug)]
 pub struct Adapter {
@@ -497,7 +505,15 @@ impl Adapter {
                         break;
                     }
                     let remaining = cap - state.bytes_in_flight;
-                    let n = state.write_buffer.len().min(self.mss).min(remaining);
+                    // Effective send MSS: never exceed what the peer said it
+                    // can receive, or the default if it said nothing.
+                    let peer_mss = match (state.peer_mss, self.peer_ip) {
+                        (Some(mss), _) => mss as usize,
+                        (None, IpAddr::V4(_)) => DEFAULT_SEND_MSS_V4,
+                        (None, IpAddr::V6(_)) => DEFAULT_SEND_MSS_V6,
+                    };
+                    let mss = self.mss.min(peer_mss);
+                    let n = state.write_buffer.len().min(mss).min(remaining);
                     if n == 0 {
                         break;
                     }
@@ -764,6 +780,7 @@ impl Adapter {
                         state.seq = state.seq.wrapping_add(1);
                         state.status = ConnectionStatus::Connected;
                         state.peer_wscale = crate::packets::parse_window_scale(&res.options);
+                        state.peer_mss = crate::packets::parse_mss(&res.options);
                         let shift = state.peer_wscale.unwrap_or(0);
                         state.peer_window = (res.window_size as u32) << shift;
                         ack_me = Some(res.destination_port);
@@ -1685,5 +1702,85 @@ mod tests {
             Some(OUR_WSCALE),
             "window scale must still be advertised alongside MSS"
         );
+    }
+
+    /// Segments never exceed the MSS the peer advertised in its SYN-ACK, even
+    /// when our own MSS is larger.
+    #[tokio::test]
+    async fn peer_mss_caps_segment_size() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(10);
+
+        let (hp_result, _) = tokio::join!(adapter.connect(PEER_PORT), async {
+            let syn = read_pkt(&mut test_rx).await;
+            let tcp = tcp_seg_with_opts(
+                syn.source_port,
+                PEER_ISN,
+                syn.sequence_number.wrapping_add(1),
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &crate::packets::mss_option(4),
+                &[],
+            );
+            let ip = crate::packets::Ipv6Packet::create(
+                PEER_IP,
+                HOST_IP,
+                ProtocolNumber::Tcp,
+                255,
+                &tcp,
+            );
+            test_tx.write_all(&ip).await.unwrap();
+            let _ack = read_pkt(&mut test_rx).await;
+        });
+        let hp = hp_result.expect("connect failed");
+
+        adapter.queue_send(&[b'a'; 10], hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let mut sizes = Vec::new();
+        while sizes.iter().sum::<usize>() < 10 {
+            sizes.push(read_pkt(&mut test_rx).await.payload.len());
+        }
+        assert_eq!(
+            sizes,
+            [4, 4, 2],
+            "segments must be capped at the peer's MSS"
+        );
+    }
+
+    /// With no MSS option in the SYN-ACK, the default send MSS applies
+    /// (RFC 9293 3.7.1) even when our own MSS is larger.
+    #[tokio::test]
+    async fn missing_peer_mss_falls_back_to_default() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(8000);
+
+        // The shared handshake helper sends a SYN-ACK with no options.
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        adapter.queue_send(&[b'a'; 2000], hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let first = read_pkt(&mut test_rx).await;
+        assert_eq!(first.payload.len(), DEFAULT_SEND_MSS_V6);
     }
 }
