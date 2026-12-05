@@ -15,7 +15,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io::ErrorKind,
     net::IpAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[cfg(feature = "pcap")]
@@ -45,6 +48,10 @@ const MAX_RETRIES: u32 = 5;
 const INITIAL_RTO_MS: u64 = 200;
 
 const OUR_WSCALE: u8 = 8;
+
+/// Receive buffer budget per connection: the most unread data we let the peer
+/// have outstanding. The largest window expressible at OUR_WSCALE.
+pub(crate) const RECV_WINDOW_CAP: usize = 0xffff << OUR_WSCALE;
 
 /// Default cap on bytes in flight per connection, in bytes. Overridden via
 /// [`Adapter::set_send_window`].
@@ -93,6 +100,14 @@ struct ConnectionState {
     bytes_in_flight: usize,
     peer_window: u32,
     peer_wscale: Option<u8>,
+    /// Scale applied to windows we advertise: OUR_WSCALE once the peer's
+    /// SYN-ACK agrees to scaling (RFC 7323 requires both SYNs), else 0.
+    wscale: u8,
+    /// Bytes handed to the consumer's channel but not yet read by it (handle
+    /// mode). Together with `read_buffer` this is what fills our window.
+    unread: Arc<AtomicUsize>,
+    /// The receive window we last advertised, in bytes.
+    last_adv_window: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,7 +131,41 @@ impl ConnectionState {
             bytes_in_flight: 0,
             peer_window: 0,
             peer_wscale: None,
+            wscale: 0,
+            unread: Arc::new(AtomicUsize::new(0)),
+            last_adv_window: RECV_WINDOW_CAP,
         }
+    }
+
+    /// Receive window left: the budget minus data the consumer hasn't read.
+    fn window_bytes(&self) -> usize {
+        let used = self.read_buffer.len() + self.unread.load(Ordering::Acquire);
+        RECV_WINDOW_CAP.saturating_sub(used)
+    }
+
+    /// Largest window we can express with the negotiated scale.
+    fn max_window(&self) -> usize {
+        (0xffff_usize << self.wscale).min(RECV_WINDOW_CAP)
+    }
+
+    /// Whether our last advertisement was squeezed enough that a window
+    /// update may be owed once the consumer catches up.
+    fn window_squeezed(&self) -> bool {
+        self.status == ConnectionStatus::Connected && self.last_adv_window < self.max_window() / 2
+    }
+
+    /// Whether the consumer has drained enough since our last advertisement
+    /// that the peer should be told the window reopened.
+    fn needs_window_update(&self) -> bool {
+        let max = self.max_window();
+        self.window_squeezed() && self.window_bytes().min(max) >= self.last_adv_window + max / 4
+    }
+
+    /// The window field for an outgoing segment, recording what we advertised.
+    fn take_window_field(&mut self) -> u16 {
+        let field = (self.window_bytes() >> self.wscale).min(0xffff);
+        self.last_adv_window = field << self.wscale;
+        field as u16
     }
 }
 
@@ -294,7 +343,8 @@ impl Adapter {
     }
 
     pub(crate) async fn close(&mut self, host_port: u16) -> Result<(), std::io::Error> {
-        if let Some(state) = self.states.remove(&host_port) {
+        if let Some(mut state) = self.states.remove(&host_port) {
+            let window = state.take_window_field();
             let tcp = TcpPacket::create(
                 self.host_ip,
                 self.peer_ip,
@@ -307,7 +357,7 @@ impl Adapter {
                     ack: true,
                     ..Default::default()
                 },
-                u16::MAX - 1,
+                window,
                 &[],
                 &[],
             );
@@ -361,6 +411,13 @@ impl Adapter {
                 "not connected",
             )),
         }
+    }
+
+    /// Shared counter of bytes delivered towards the consumer of `host_port`
+    /// but not yet read. The handle adds what it forwards; the stream
+    /// subtracts what it hands to its reader.
+    pub(crate) fn unread_counter(&self, host_port: u16) -> Option<Arc<AtomicUsize>> {
+        self.states.get(&host_port).map(|s| s.unread.clone())
     }
 
     pub(crate) fn uncache_all(&mut self, host_port: u16) -> Result<Vec<u8>, std::io::Error> {
@@ -465,6 +522,7 @@ impl Adapter {
                 !s.unacked.is_empty()
                     || !s.write_buffer.is_empty()
                     || matches!(s.status, ConnectionStatus::WaitingForSyn)
+                    || s.window_squeezed()
             })
     }
 
@@ -511,6 +569,19 @@ impl Adapter {
                     state.write_buffer.drain(..chunk_len);
                 }
             }
+        }
+
+        // Window updates: once the consumer has drained enough of what squeezed
+        // our advertised window, tell the peer, so it doesn't sit on a closed
+        // window until its persist timer fires.
+        let reopened: Vec<u16> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.needs_window_update())
+            .map(|(hp, _)| *hp)
+            .collect();
+        for hp in reopened {
+            self.ack(hp).await?;
         }
 
         // Reap connections that were dropped while we had the lock.
@@ -582,9 +653,10 @@ impl Adapter {
                     }
 
                     let ip = {
-                        let Some(state) = self.states.get(&hp) else {
+                        let Some(state) = self.states.get_mut(&hp) else {
                             continue;
                         };
+                        let window = state.take_window_field();
                         let tcp = TcpPacket::create(
                             self.host_ip,
                             self.peer_ip,
@@ -597,7 +669,7 @@ impl Adapter {
                                 ack: true,
                                 ..Default::default()
                             },
-                            u16::MAX - 1,
+                            window,
                             &[],
                             &data,
                         );
@@ -762,6 +834,11 @@ impl Adapter {
                         state.seq = state.seq.wrapping_add(1);
                         state.status = ConnectionStatus::Connected;
                         state.peer_wscale = crate::packets::parse_window_scale(&res.options);
+                        state.wscale = if state.peer_wscale.is_some() {
+                            OUR_WSCALE
+                        } else {
+                            0
+                        };
                         let shift = state.peer_wscale.unwrap_or(0);
                         state.peer_window = (res.window_size as u32) << shift;
                         ack_me = Some(res.destination_port);
@@ -880,12 +957,13 @@ impl Adapter {
     }
 
     async fn ack(&mut self, host_port: u16) -> Result<(), std::io::Error> {
-        let Some(state) = self.states.get(&host_port) else {
+        let Some(state) = self.states.get_mut(&host_port) else {
             return Err(std::io::Error::new(
                 ErrorKind::NotConnected,
                 "not connected",
             ));
         };
+        let window = state.take_window_field();
         let tcp = TcpPacket::create(
             self.host_ip,
             self.peer_ip,
@@ -897,19 +975,18 @@ impl Adapter {
                 ack: true,
                 ..Default::default()
             },
-            u16::MAX - 1,
+            window,
             &[],
             &[],
         );
         let ip = self.ip_wrap(&tcp);
-        let _ = state;
         self.log_packet(&ip)?;
         self.send_packet(ip).await
     }
 
     /// Send a PSH segment and record it in the unacked queue.
     async fn psh(&mut self, data: Arc<[u8]>, host_port: u16) -> Result<(), std::io::Error> {
-        let Some(state) = self.states.get(&host_port) else {
+        let Some(state) = self.states.get_mut(&host_port) else {
             return Err(std::io::Error::new(
                 ErrorKind::NotConnected,
                 "not connected",
@@ -920,6 +997,7 @@ impl Adapter {
         }
         trace!("psh {} bytes on hp={host_port}", data.len());
         let seq = state.seq;
+        let window = state.take_window_field();
         let tcp = TcpPacket::create(
             self.host_ip,
             self.peer_ip,
@@ -932,12 +1010,11 @@ impl Adapter {
                 ack: true,
                 ..Default::default()
             },
-            u16::MAX - 1,
+            window,
             &[],
             &data,
         );
         let ip = self.ip_wrap(&tcp);
-        let _ = state;
 
         // Record the segment before the await: the packet is queued either way, so
         // a cancelled flush must not leave it to be sent again under a stale seq.
@@ -1685,5 +1762,197 @@ mod tests {
             second_read.is_empty(),
             "duplicate payload must not be re-buffered"
         );
+    }
+
+    /// A closed transport must surface as an error, not as "need more bytes"
+    /// re-polled forever.
+    #[tokio::test]
+    async fn transport_eof_is_error_not_spin() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        drop(test_end);
+        let r = tokio::time::timeout(Duration::from_secs(1), adapter.process_tcp_packet())
+            .await
+            .expect("process_tcp_packet must not hang on EOF");
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+    }
+
+    fn data_seg(hp: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+        tcp_seg(
+            hp,
+            seq,
+            0,
+            TcpFlags {
+                psh: true,
+                ack: true,
+                ..Default::default()
+            },
+            payload,
+        )
+    }
+
+    /// Without a Window Scale option in the SYN-ACK, windows go out unscaled,
+    /// shrink as unread data piles up, and reopen with an unsolicited update.
+    #[tokio::test]
+    async fn receive_window_tracks_unread_data() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let unread = adapter.unread_counter(hp).unwrap();
+
+        // Consumer is sitting on all but 1000 bytes of the budget.
+        unread.store(RECV_WINDOW_CAP - 1000, Ordering::Release);
+        adapter
+            .process_tcp_packet_from_payload(&data_seg(hp, PEER_ISN + 1, b"hi"))
+            .await
+            .unwrap();
+        let ack = read_pkt(&mut test_rx).await;
+        assert_eq!(ack.window_size, 998, "window = budget - unread - buffered");
+        assert!(
+            adapter.has_pending_work(),
+            "a squeezed window is pending work"
+        );
+
+        // Consumer drains everything: the next flush sends a window update.
+        adapter.uncache_all(hp).unwrap();
+        unread.store(0, Ordering::Release);
+        adapter.write_buffer_flush().await.unwrap();
+        let update = read_pkt(&mut test_rx).await;
+        assert!(update.flags.ack && update.payload.is_empty());
+        assert_eq!(update.window_size, 0xffff, "unscaled window caps at 65535");
+
+        // No further updates once the peer knows the window is open.
+        assert!(!adapter.has_pending_work());
+        adapter.write_buffer_flush().await.unwrap();
+        let mut probe = [0u8; 1];
+        let extra = tokio::time::timeout(Duration::from_millis(50), test_rx.read(&mut probe)).await;
+        assert!(extra.is_err(), "no duplicate window update expected");
+    }
+
+    /// When the peer agrees to window scaling, advertised windows are shifted.
+    #[tokio::test]
+    async fn receive_window_scaled_when_negotiated() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        let (hp, _) = tokio::join!(adapter.connect(PEER_PORT), async {
+            let syn = read_pkt(&mut test_rx).await;
+            let synack = tcp_seg_with_opts(
+                syn.source_port,
+                PEER_ISN,
+                syn.sequence_number.wrapping_add(1),
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &crate::packets::window_scale_option(6),
+                &[],
+            );
+            let ip = crate::packets::Ipv6Packet::create(
+                PEER_IP,
+                HOST_IP,
+                ProtocolNumber::Tcp,
+                255,
+                &synack,
+            );
+            test_tx.write_all(&ip).await.unwrap();
+            let ack = read_pkt(&mut test_rx).await;
+            assert_eq!(ack.window_size as usize, RECV_WINDOW_CAP >> OUR_WSCALE);
+        });
+        let hp = hp.unwrap();
+
+        adapter
+            .unread_counter(hp)
+            .unwrap()
+            .store(RECV_WINDOW_CAP / 2, Ordering::Release);
+        adapter
+            .process_tcp_packet_from_payload(&data_seg(hp, PEER_ISN + 1, b"hi"))
+            .await
+            .unwrap();
+        let ack = read_pkt(&mut test_rx).await;
+        assert_eq!(
+            ack.window_size as usize,
+            (RECV_WINDOW_CAP - RECV_WINDOW_CAP / 2 - 2) >> OUR_WSCALE
+        );
+    }
+
+    /// In handle mode the background task sends the window update on its own
+    /// once the reader drains a squeezed window, with no inbound traffic to
+    /// prompt it.
+    #[tokio::test]
+    async fn handle_reopens_window_after_reader_drains() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut handle = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        )
+        .to_async_handle();
+
+        let (stream, hp) = tokio::join!(handle.connect(PEER_PORT), async {
+            let syn = read_pkt(&mut test_rx).await;
+            test_tx
+                .write_all(&peer_ipv6_pkt(
+                    syn.source_port,
+                    PEER_ISN,
+                    syn.sequence_number.wrapping_add(1),
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            read_pkt(&mut test_rx).await;
+            syn.source_port
+        });
+        let mut stream = stream.unwrap();
+
+        // Pretend the reader is sitting on nearly the whole budget, then let
+        // a little data arrive: the ACK advertises the squeezed window.
+        stream
+            .unread_for_test()
+            .fetch_add(RECV_WINDOW_CAP - 1000, Ordering::AcqRel);
+        test_tx
+            .write_all(&crate::packets::Ipv6Packet::create(
+                PEER_IP,
+                HOST_IP,
+                ProtocolNumber::Tcp,
+                255,
+                &data_seg(hp, PEER_ISN + 1, b"hi"),
+            ))
+            .await
+            .unwrap();
+        let ack = read_pkt(&mut test_rx).await;
+        assert_eq!(ack.window_size, 998);
+
+        // The reader catches up.
+        let mut buf = [0u8; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+        stream.unread_for_test().store(0, Ordering::Release);
+
+        let update = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut test_rx))
+            .await
+            .expect("window update must be sent without any inbound traffic");
+        assert!(update.flags.ack && update.payload.is_empty());
+        assert_eq!(update.window_size, 0xffff);
     }
 }

@@ -29,7 +29,15 @@
 //! The task exits when the last [`AdapterHandle`] is dropped or when
 //! [`AdapterHandle::close`] is called.
 
-use std::{collections::HashMap, net::IpAddr, sync::Mutex, task::Poll};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::Poll,
+};
 
 #[cfg(feature = "pcap")]
 use std::path::PathBuf;
@@ -44,19 +52,24 @@ use tracing::trace;
 use crate::adapter::{ConnectionStatus, UdpDatagram};
 use crate::time::timeout;
 
+/// A new connection's host port, its inbound data channel, and its unread-byte
+/// counter.
+type ConnectToPortRes = oneshot::Sender<
+    Result<
+        (
+            u16,
+            mpsc::UnboundedReceiver<Result<Vec<u8>, std::io::Error>>,
+            Arc<AtomicUsize>,
+        ),
+        std::io::Error,
+    >,
+>;
+
 enum HandleMessage {
     /// Returns the host port
     ConnectToPort {
         target: u16,
-        res: oneshot::Sender<
-            Result<
-                (
-                    u16,
-                    mpsc::UnboundedReceiver<Result<Vec<u8>, std::io::Error>>,
-                ),
-                std::io::Error,
-            >,
-        >,
+        res: ConnectToPortRes,
     },
     Close {
         host_port: u16,
@@ -87,16 +100,21 @@ enum HandleMessage {
     Die,
 }
 
+/// Per connection: the channel to its StreamHandle, and the shared count of
+/// bytes sent down it that the reader hasn't consumed yet.
+type ConnTx = (
+    mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>,
+    Arc<AtomicUsize>,
+);
+
 /// Push newly received bytes to each connection's channel, and close the ones
 /// that died, passing any error other than a clean EOF on to the reader.
-async fn deliver(
-    adapter: &mut crate::adapter::Adapter,
-    handles: &mut HashMap<u16, mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>>,
-) {
+async fn deliver(adapter: &mut crate::adapter::Adapter, handles: &mut HashMap<u16, ConnTx>) {
     let mut dead = Vec::new();
-    for (&hp, tx) in handles.iter() {
+    for (&hp, (tx, unread)) in handles.iter() {
         match adapter.uncache_all(hp) {
             Ok(buf) if !buf.is_empty() => {
+                unread.fetch_add(buf.len(), Ordering::AcqRel);
                 if tx.send(Ok(buf)).is_err() {
                     dead.push(hp);
                 }
@@ -114,7 +132,7 @@ async fn deliver(
     }
 
     let mut to_close = Vec::new();
-    for (&hp, tx) in handles.iter() {
+    for (&hp, (tx, _)) in handles.iter() {
         if let Ok(ConnectionStatus::Error(kind)) = adapter.get_status(hp) {
             if kind != std::io::ErrorKind::UnexpectedEof {
                 let _ = tx.send(Err(std::io::Error::from(kind)));
@@ -148,8 +166,7 @@ impl AdapterHandle {
         let peer_ip = adapter.peer_ip();
         let (tx, mut rx) = mpsc::unbounded_channel::<HandleMessage>();
         crate::spawn(async move {
-            let mut handles: HashMap<u16, mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>> =
-                HashMap::new();
+            let mut handles: HashMap<u16, ConnTx> = HashMap::new();
             let mut udp_handles: HashMap<u16, mpsc::UnboundedSender<UdpDatagram>> = HashMap::new();
 
             loop {
@@ -164,8 +181,10 @@ impl AdapterHandle {
                                     let connect_response = match adapter.connect(target).await {
                                         Ok(c) => {
                                             let (ptx, prx) = mpsc::unbounded_channel();
-                                            handles.insert(c, ptx);
-                                            Ok((c, prx))
+                                            let unread =
+                                                adapter.unread_counter(c).unwrap_or_default();
+                                            handles.insert(c, (ptx, unread.clone()));
+                                            Ok((c, prx, unread))
                                         }
                                         Err(e) => Err(e),
                                     };
@@ -228,7 +247,7 @@ impl AdapterHandle {
                     r = adapter.process_tcp_packet() => {
                         if let Err(e) = r {
                             // propagate error to all streams; close them
-                            for (hp, tx) in handles.drain() {
+                            for (hp, (tx, _)) in handles.drain() {
                                 let _ = tx.send(Err(e.kind().into())); // or clone/convert
                                 let _ = adapter.close(hp).await;
                             }
@@ -320,9 +339,10 @@ impl AdapterHandle {
 
         match timeout(std::time::Duration::from_secs(8), res_rx).await {
             Ok(Ok(r)) => {
-                let (host_port, recv_channel) = r?;
+                let (host_port, recv_channel, unread) = r?;
                 Ok(StreamHandle {
                     host_port,
+                    unread,
                     recv_channel: Mutex::new(recv_channel),
                     send_channel: self.sender.clone(),
                     read_buffer: Vec::new(),
@@ -386,6 +406,9 @@ impl AdapterHandle {
 #[derive(Debug)]
 pub struct StreamHandle {
     host_port: u16,
+    /// Bytes forwarded by the adapter task but not yet returned to our reader;
+    /// the adapter sizes its advertised receive window from this.
+    unread: Arc<AtomicUsize>,
     // Mutex only exists to satisfy the `Sync` bound on `ReadWrite`; this is the
     // sole owner of the receiver, so it should never actually contend.
     recv_channel: Mutex<mpsc::UnboundedReceiver<Result<Vec<u8>, std::io::Error>>>,
@@ -396,6 +419,11 @@ pub struct StreamHandle {
 }
 
 impl StreamHandle {
+    #[cfg(test)]
+    pub(crate) fn unread_for_test(&self) -> &Arc<AtomicUsize> {
+        &self.unread
+    }
+
     pub fn close(&mut self) {
         let _ = self.send_channel.send(HandleMessage::Close {
             host_port: self.host_port,
@@ -414,6 +442,7 @@ impl AsyncRead for StreamHandle {
             let n = buf.remaining().min(self.read_buffer.len());
             buf.put_slice(&self.read_buffer[..n]);
             self.read_buffer.drain(..n); // fewer allocs than to_vec + reassign
+            self.unread.fetch_sub(n, Ordering::AcqRel);
             return Poll::Ready(Ok(()));
         }
 
@@ -425,6 +454,7 @@ impl AsyncRead for StreamHandle {
         // this should always return, since we're the only owner of the mutex. The mutex is only
         // used to satisfy the `Send` bounds of ReadWrite.
         let mut extend_slice = Vec::new();
+        let mut delivered = 0;
         let res = match lock.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
 
@@ -439,6 +469,7 @@ impl AsyncRead for StreamHandle {
                 Ok(data) => {
                     let n = buf.remaining().min(data.len());
                     buf.put_slice(&data[..n]);
+                    delivered = n;
                     if n < data.len() {
                         extend_slice = data[n..].to_vec();
                     }
@@ -449,6 +480,9 @@ impl AsyncRead for StreamHandle {
         };
         std::mem::drop(lock);
         self.read_buffer.extend(extend_slice);
+        if delivered > 0 {
+            self.unread.fetch_sub(delivered, Ordering::AcqRel);
+        }
         res
     }
 }
