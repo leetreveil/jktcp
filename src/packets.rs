@@ -672,6 +672,35 @@ impl TcpPacket {
 }
 
 /// Build a TCP Window Scale option
+/// Build a Maximum Segment Size option (RFC 9293 3.7.1): the largest segment
+/// payload we are willing to receive.
+pub fn mss_option(mss: u16) -> [u8; 4] {
+    let [hi, lo] = mss.to_be_bytes();
+    [2, 4, hi, lo]
+}
+
+/// Scan a TCP options blob for the MSS option.
+pub fn parse_mss(options: &[u8]) -> Option<u16> {
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            0 => return None,
+            1 => i += 1,
+            kind => {
+                let len = *options.get(i + 1)? as usize;
+                if len < 2 || i + len > options.len() {
+                    return None;
+                }
+                if kind == 2 && len == 4 {
+                    return Some(u16::from_be_bytes([options[i + 2], options[i + 3]]));
+                }
+                i += len;
+            }
+        }
+    }
+    None
+}
+
 pub fn window_scale_option(shift: u8) -> [u8; 3] {
     // kind=3, length=3, shift_count
     [3, 3, shift.min(14)]

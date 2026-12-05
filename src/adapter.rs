@@ -848,8 +848,17 @@ impl Adapter {
                 "not connected",
             ));
         };
+        // Advertise our MSS, or the peer falls back to the protocol default
+        // (536 bytes for IPv4, 1220 for IPv6) and fragments bulk transfers
+        // into far more segments than the tunnel needs. Capped so the largest
+        // packet the peer may send still fits `read_buf`.
+        let mss = self
+            .mss
+            .min(self.read_buf.len() - 40 - 60)
+            .min(u16::MAX as usize) as u16;
         // Advertise window scaling so the peer can scale its window field.
-        let wscale = crate::packets::window_scale_option(OUR_WSCALE);
+        let mut options = crate::packets::mss_option(mss).to_vec();
+        options.extend_from_slice(&crate::packets::window_scale_option(OUR_WSCALE));
         let tcp = TcpPacket::create(
             self.host_ip,
             self.peer_ip,
@@ -862,7 +871,7 @@ impl Adapter {
                 ..Default::default()
             },
             u16::MAX - 1,
-            &wscale,
+            &options,
             &[],
         );
         let ip = self.ip_wrap(&tcp);
@@ -1447,6 +1456,36 @@ mod tests {
         let shift =
             crate::packets::parse_window_scale(&syn.options).expect("SYN should include WSopt");
         assert_eq!(shift, OUR_WSCALE, "advertised wscale should match constant");
+    }
+
+    /// Our outbound SYN advertises the configured MSS, capped to what the
+    /// read buffer can hold.
+    #[tokio::test]
+    async fn syn_advertises_mss() {
+        tokio::time::pause();
+
+        for (configured, advertised) in [(16000, 16000), (1 << 20, 65536 - 100)] {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+            let (mut test_rx, _test_tx) = tokio::io::split(test_end);
+            let mut adapter = Adapter::new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            );
+            adapter.set_mss(configured);
+
+            let connect_fut = adapter.connect(PEER_PORT);
+            let (_unused, syn) = tokio::join!(connect_fut, async { read_pkt(&mut test_rx).await });
+
+            assert_eq!(
+                crate::packets::parse_mss(&syn.options),
+                Some(advertised as u16)
+            );
+            assert_eq!(
+                crate::packets::parse_window_scale(&syn.options),
+                Some(OUR_WSCALE)
+            );
+        }
     }
 
     /// When the peer's SYN-ACK includes a window scale, subsequent window
